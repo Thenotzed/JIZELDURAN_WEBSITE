@@ -1,0 +1,154 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures:
+//
+// Collection: users
+// Document ID: {uid} (matches Firebase Auth UID)
+// Fields:
+//   - name: string (required, 1..100 chars, mutable by owner)
+//   - email: string (required, 3..254 chars, must match request.auth.token.email on create, immutable)
+//   - role: string (required, 'student' | 'teacher', must be 'student' on self-create, immutable;
+//                   teacher role is provisioned out-of-band via Firebase Console / Admin SDK)
+//   - createdAt: timestamp (required, must equal request.time on create, immutable)
+//
+// Collection: grades
+// Document ID: {gradeId} (auto-generated)
+// Fields:
+//   - studentId: string (required, 1..128 chars) - Firebase Auth UID of the student
+//   - studentName: string (required, 1..100 chars) - Denormalized student display name
+//   - subject: string (required, 1..120 chars) - Subject or course name
+//   - term: string (required, 0..60 chars) - Grading period / term (may be empty)
+//   - score: string (required, 1..40 chars) - Grade or score value
+//   - remarks: string (required, 0..500 chars) - Optional teacher remarks (may be empty)
+//   - teacherId: string (required, must equal request.auth.uid on create and update)
+//   - updatedAt: timestamp (required, must equal request.time on create and update)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the caller is authenticated
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Check if the caller is the owner of the given user ID
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Check if the caller has the 'teacher' role in their user profile
+    function isTeacher() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'teacher';
+    }
+
+    // Validate that the document contains exact required and allowed fields (no missing or extra keys)
+    function hasExactFields(data, fields) {
+      return data.keys().hasAll(fields) && data.keys().hasOnly(fields);
+    }
+
+    // Validate that a field is a string within [minLen, maxLen]
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Validate that immutable fields are unchanged on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ===============================================================
+
+    function isValidUser(data) {
+      return hasExactFields(data, ['name', 'email', 'role', 'createdAt']) &&
+        isValidString(data.name, 1, 100) &&
+        isValidString(data.email, 3, 254) &&
+        data.role is string && data.role in ['student', 'teacher'] &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidGrade(data) {
+      return hasExactFields(data, [
+          'studentId',
+          'studentName',
+          'subject',
+          'term',
+          'score',
+          'remarks',
+          'teacherId',
+          'updatedAt'
+        ]) &&
+        isValidString(data.studentId, 1, 128) &&
+        isValidString(data.studentName, 1, 100) &&
+        isValidString(data.subject, 1, 120) &&
+        isValidString(data.term, 0, 60) &&
+        isValidString(data.score, 1, 40) &&
+        isValidString(data.remarks, 0, 500) &&
+        data.teacherId is string && data.teacherId == request.auth.uid &&
+        data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /users/{uid} {
+      // Owners can read their own profile; teachers can read any user profile
+      allow get: if isOwner(uid) || isTeacher();
+
+      // Only teachers can list users (e.g., to select students when assigning grades)
+      allow list: if isTeacher();
+
+      // Users can create only their own profile as a 'student' with their verified auth email
+      allow create: if isOwner(uid) &&
+        isValidUser(request.resource.data) &&
+        request.resource.data.role == 'student' &&
+        'email' in request.auth.token &&
+        request.resource.data.email == request.auth.token.email &&
+        request.resource.data.createdAt == request.time;
+
+      // Users can update only their own 'name'; role, email, and createdAt are strictly immutable
+      allow update: if isOwner(uid) &&
+        isValidUser(request.resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name']) &&
+        areImmutableFieldsUnchanged(['email', 'role', 'createdAt']);
+
+      // Profile deletion is disallowed from client SDKs
+      allow delete: if false;
+    }
+
+    match /grades/{gradeId} {
+      // Students can read/query only their own grades (where studentId == auth.uid);
+      // teachers can read/query all grades
+      allow read: if isSignedIn() && (
+        resource.data.studentId == request.auth.uid || isTeacher()
+      );
+
+      // Only teachers can create, update, or delete grades
+      allow create: if isTeacher() && isValidGrade(request.resource.data);
+      allow update: if isTeacher() && isValidGrade(request.resource.data);
+      allow delete: if isTeacher();
+    }
+
+    // ===============================================================
+    // Default Deny Catch-All
+    // ===============================================================
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
